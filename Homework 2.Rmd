@@ -1,0 +1,244 @@
+---
+title: "Homework 2"
+author: "Taqi Alyousuf"
+date: "2026-02-24"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+
+```{r}
+# walmart_app.R
+library(shiny)
+library(tidyverse)
+
+DATA_URL <- "https://raw.githubusercontent.com/Sayedta8i/STAT-436-Homework-2/main/Walmart_Sales.csv"
+
+read_data <- function(url = DATA_URL) {
+  readr::read_csv(url, show_col_types = FALSE)
+}
+
+snap_to_nearest_date <- function(target_date, valid_dates) {
+  if (is.null(target_date) || is.na(target_date)) return(valid_dates[1])
+  valid_dates[which.min(abs(as.numeric(valid_dates - target_date)))]
+}
+
+ui <- fluidPage(
+  titlePanel("Walmart Weekly Sales Explorer"),
+  p("Goal: explore how weekly sales change by store, time, holidays, and key factors."),
+  p("Tip: select a few stores (2 to 4) for clearer comparison. Holiday weeks can be marked on the time series."),
+  p("Click a point in the scatterplot to inspect a week."),
+
+  sidebarLayout(
+    sidebarPanel(
+      h4("Filters"),
+      uiOutput("store_ui"),
+      dateRangeInput("date_rng", "Date range (dataset dates only)"),
+      selectInput(
+        "holiday", "Holiday filter",
+        choices = c("All", "Holiday only", "Non-holiday only"),
+        selected = "All"
+      ),
+
+      hr(),
+
+      h4("Sales over time"),
+      radioButtons(
+        "ts_mode", "Y-axis",
+        choices = c("Sales index (per-store)", "Weekly sales (raw)"),
+        selected = "Sales index (per-store)"
+      ),
+      checkboxInput("show_holiday_lines", "Mark holiday weeks", value = TRUE),
+      checkboxInput("log_y", "Log scale y-axis (sales)", value = FALSE),
+
+      hr(),
+
+      h4("Sales vs factors"),
+      selectInput(
+        "xvar", "X-axis",
+        choices = c("Temperature", "Fuel_Price", "CPI", "Unemployment"),
+        selected = "Temperature"
+      ),
+      checkboxInput("show_trend", "Show trend line", value = TRUE)
+    ),
+
+    mainPanel(
+      tabsetPanel(
+        tabPanel("Sales over time", br(), plotOutput("ts_plot", height = 420)),
+        tabPanel(
+          "Sales vs factors",
+          br(),
+          plotOutput("sc_plot", height = 420, click = "plot_click"),
+          br(),
+          verbatimTextOutput("click_text")
+        ),
+        tabPanel(
+          "About",
+          br(),
+          tags$ul(
+            tags$li("Dataset sourced from Kaggle (Walmart weekly sales)."),
+            tags$li("Hosted as a public CSV on GitHub so the app can rerun without edits."),
+            tags$li("This app is for exploring patterns and comparisons, not proving causality.")
+          )
+        )
+      )
+    )
+  )
+)
+
+server <- function(input, output, session) {
+
+  dat <- reactiveVal(NULL)
+  valid_dates <- reactiveVal(NULL)
+
+  observe({
+    d <- read_data() %>%
+      mutate(
+        Date = as.Date(Date, format = "%d-%m-%Y"),
+        Store = as.integer(Store),
+        Holiday = if_else(Holiday_Flag == 1, "Holiday", "Non-holiday")
+      ) %>%
+      arrange(Date)
+
+    dat(d)
+    vd <- sort(unique(d$Date))
+    valid_dates(vd)
+
+    updateDateRangeInput(
+      session, "date_rng",
+      start = min(vd),
+      end = max(vd),
+      min = min(vd),
+      max = max(vd)
+    )
+  })
+
+  output$store_ui <- renderUI({
+    d <- dat(); req(d)
+    stores <- sort(unique(d$Store))
+    default_stores <- stores[1:min(2, length(stores))]
+    selectInput("stores", "Store(s)", choices = stores, selected = default_stores, multiple = TRUE)
+  })
+
+  observeEvent(input$date_rng, {
+    vd <- valid_dates()
+    req(vd)
+
+    dr <- input$date_rng
+    if (is.null(dr) || any(is.na(dr))) return()
+
+    s <- snap_to_nearest_date(dr[1], vd)
+    e <- snap_to_nearest_date(dr[2], vd)
+
+    if (s > e) {
+      tmp <- s
+      s <- e
+      e <- tmp
+    }
+
+    if (!identical(as.Date(dr[1]), s) || !identical(as.Date(dr[2]), e)) {
+      updateDateRangeInput(session, "date_rng", start = s, end = e)
+    }
+  }, ignoreInit = TRUE)
+
+  filtered <- reactive({
+    d <- dat()
+    vd <- valid_dates()
+    req(d, vd, input$stores, input$date_rng, input$holiday)
+
+    out <- d %>%
+      filter(Store %in% input$stores) %>%
+      filter(Date >= input$date_rng[1], Date <= input$date_rng[2]) %>%
+      filter(Date %in% vd)
+
+    if (input$holiday == "Holiday only") out <- out %>% filter(Holiday_Flag == 1)
+    if (input$holiday == "Non-holiday only") out <- out %>% filter(Holiday_Flag == 0)
+
+    out
+  })
+
+  output$ts_plot <- renderPlot({
+    d <- filtered()
+    validate(need(nrow(d) > 0, "No data for these filters. Try a wider date range or switch Holiday filter to All."))
+
+    holiday_dates <- d %>% filter(Holiday_Flag == 1) %>% distinct(Date)
+
+    if (input$ts_mode == "Sales index (per-store)") {
+      d <- d %>%
+        group_by(Store) %>%
+        mutate(Sales_Index = Weekly_Sales / mean(Weekly_Sales, na.rm = TRUE)) %>%
+        ungroup()
+
+      p <- ggplot(d, aes(Date, Sales_Index, color = factor(Store))) +
+        geom_line(alpha = 0.9) +
+        labs(x = "Date", y = "Sales index (1 = store average)", color = "Store") +
+        theme_minimal(base_size = 12)
+
+    } else {
+      p <- ggplot(d, aes(Date, Weekly_Sales, color = factor(Store))) +
+        geom_line(alpha = 0.9) +
+        labs(x = "Date", y = "Weekly Sales", color = "Store") +
+        theme_minimal(base_size = 12)
+
+      if (isTRUE(input$log_y)) p <- p + scale_y_log10()
+    }
+
+    if (isTRUE(input$show_holiday_lines) && nrow(holiday_dates) > 0) {
+      p <- p + geom_vline(data = holiday_dates, aes(xintercept = Date), alpha = 0.2)
+    }
+
+    p
+  })
+
+  output$sc_plot <- renderPlot({
+    d <- filtered()
+    validate(need(nrow(d) > 0, "No data for these filters. Try a wider date range or switch Holiday filter to All."))
+
+    p <- ggplot(d, aes(x = .data[[input$xvar]], y = Weekly_Sales, color = factor(Store))) +
+      geom_point(alpha = 0.5, size = 2) +
+      labs(x = input$xvar, y = "Weekly Sales", color = "Store") +
+      theme_minimal(base_size = 12)
+
+    if (isTRUE(input$show_trend)) {
+      p <- p + geom_smooth(method = "lm", se = FALSE)
+    }
+
+    if (isTRUE(input$log_y)) {
+      p <- p + scale_y_log10()
+    }
+
+    p
+  })
+
+  output$click_text <- renderText({
+    d <- filtered()
+    req(nrow(d) > 0)
+
+    clk <- input$plot_click
+    if (is.null(clk)) return("Click a point to see the nearest week’s details.")
+
+    x <- d[[input$xvar]]
+    dist2 <- (x - clk$x)^2 + (d$Weekly_Sales - clk$y)^2
+    one <- d[which.min(dist2), ]
+
+    paste0(
+      "Nearest point:\n",
+      "Store: ", one$Store, "\n",
+      "Date: ", one$Date, "\n",
+      "Weekly_Sales: $", format(round(one$Weekly_Sales), big.mark = ","), "\n",
+      "Holiday: ", one$Holiday, "\n",
+      input$xvar, ": ", round(one[[input$xvar]], 3), "\n",
+      "Fuel_Price: ", round(one$Fuel_Price, 3), "\n",
+      "CPI: ", round(one$CPI, 3), "\n",
+      "Unemployment: ", round(one$Unemployment, 3), "\n",
+      "Temperature: ", round(one$Temperature, 2)
+    )
+  })
+}
+
+shinyApp(ui, server)
+```
+
